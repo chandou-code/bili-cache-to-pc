@@ -36,15 +36,28 @@ def get_adb_devices():
     except Exception as e:
         return []
 
-def pull_file_from_device(source_path, target_path):
-    try:
-        result = subprocess.run(
-            ['adb', 'pull', source_path, target_path],
-            capture_output=True, text=True, timeout=60
-        )
-        return result.returncode == 0, result.stdout, result.stderr
-    except Exception as e:
-        return False, '', str(e)
+def pull_file_from_device(source_path, target_path, max_retries=3):
+    for attempt in range(max_retries):
+        try:
+            result = subprocess.run(
+                ['adb', 'pull', source_path, target_path],
+                capture_output=True, text=True, timeout=60
+            )
+            if result.returncode == 0:
+                return True, result.stdout, result.stderr
+            else:
+                if attempt < max_retries - 1:
+                    print(f'      重试 ({attempt + 1}/{max_retries})...')
+                    subprocess.run(['adb', 'wait-for-device'], timeout=10)
+                else:
+                    return False, result.stdout, result.stderr
+        except Exception as e:
+            if attempt < max_retries - 1:
+                print(f'      重试 ({attempt + 1}/{max_retries})...')
+                subprocess.run(['adb', 'wait-for-device'], timeout=10)
+            else:
+                return False, '', str(e)
+    return False, '', 'Max retries exceeded'
 
 def sanitize_filename(filename):
     invalid_chars = r'[\\/:*?"<>|]'
@@ -62,15 +75,26 @@ def read_entry_json(json_path):
     except Exception as e:
         return None
 
-def merge_m4s_to_mp4(video_path, audio_path, output_path):
-    try:
-        result = subprocess.run(
-            ['ffmpeg', '-i', video_path, '-i', audio_path, '-c', 'copy', output_path],
-            capture_output=True, text=True, timeout=120
-        )
-        return result.returncode == 0, result.stdout, result.stderr
-    except Exception as e:
-        return False, '', str(e)
+def merge_m4s_to_mp4(video_path, audio_path, output_path, max_retries=3):
+    for attempt in range(max_retries):
+        try:
+            result = subprocess.run(
+                ['ffmpeg', '-i', video_path, '-i', audio_path, '-c', 'copy', output_path],
+                capture_output=True, text=True, timeout=120
+            )
+            if result.returncode == 0:
+                return True, result.stdout, result.stderr
+            else:
+                if attempt < max_retries - 1:
+                    print(f'      重试合并 ({attempt + 1}/{max_retries})...')
+                else:
+                    return False, result.stdout, result.stderr
+        except Exception as e:
+            if attempt < max_retries - 1:
+                print(f'      重试合并 ({attempt + 1}/{max_retries})...')
+            else:
+                return False, '', str(e)
+    return False, '', 'Max retries exceeded'
 
 def get_first_entry_title(bili_download_path, av_id):
     try:
@@ -149,6 +173,14 @@ def is_already_downloaded(output_base_dir, title):
     
     return False
 
+def is_cid_completed(cid_local_path, filename):
+    mp4_file = os.path.join(cid_local_path, f'{filename}.mp4')
+    if os.path.exists(mp4_file):
+        size = os.path.getsize(mp4_file)
+        if size > 1024 * 1024:
+            return True
+    return False
+
 def process_single_cid(cid_name, bili_download_path, av_id, output_av_dir):
     cid_path_device = f'{bili_download_path}/{av_id}/{cid_name}'
     cid_path_local = os.path.join(output_av_dir, cid_name)
@@ -159,11 +191,14 @@ def process_single_cid(cid_name, bili_download_path, av_id, output_av_dir):
     entry_json_device = f'{cid_path_device}/entry.json'
     entry_json_local = os.path.join(cid_path_local, 'entry.json')
     
-    print(f'    复制 entry.json...')
-    success, stdout, stderr = pull_file_from_device(entry_json_device, cid_path_local)
-    if not success:
-        print(f'    ✗ 无法复制 entry.json')
-        return None, None
+    if not os.path.exists(entry_json_local):
+        print(f'    复制 entry.json...')
+        success, stdout, stderr = pull_file_from_device(entry_json_device, cid_path_local)
+        if not success:
+            print(f'    ✗ 无法复制 entry.json')
+            return None, None
+    else:
+        print(f'    entry.json 已存在')
     
     entry_data = read_entry_json(entry_json_local)
     if not entry_data:
@@ -184,6 +219,12 @@ def process_single_cid(cid_name, bili_download_path, av_id, output_av_dir):
         filename = f'P{page:02d}_{title[:50]}'
     
     filename = sanitize_filename(filename)
+    
+    if is_cid_completed(cid_path_local, filename):
+        size = os.path.getsize(os.path.join(cid_path_local, f'{filename}.mp4'))
+        size_str = f'{size / (1024 * 1024):.2f} MB'
+        print(f'    ✓ 已存在，跳过 ({size_str})')
+        return filename, title
     
     result = subprocess.run(
         ['adb', 'shell', 'ls', '-la', cid_path_device],
@@ -214,32 +255,44 @@ def process_single_cid(cid_name, bili_download_path, av_id, output_av_dir):
     
     os.makedirs(os.path.dirname(video_local), exist_ok=True)
     
-    print(f'    复制 video.m4s...')
-    success, stdout, stderr = pull_file_from_device(video_device, os.path.dirname(video_local))
-    if not success:
-        print(f'    ✗ 无法复制 video.m4s')
-        return None, title
+    if not os.path.exists(video_local):
+        print(f'    复制 video.m4s...')
+        success, stdout, stderr = pull_file_from_device(video_device, os.path.dirname(video_local))
+        if not success:
+            print(f'    ✗ 无法复制 video.m4s')
+            return None, title
+    else:
+        print(f'    video.m4s 已存在')
     
-    print(f'    复制 audio.m4s...')
-    success, stdout, stderr = pull_file_from_device(audio_device, os.path.dirname(audio_local))
-    if not success:
-        print(f'    ✗ 无法复制 audio.m4s')
-        return None, title
+    if not os.path.exists(audio_local):
+        print(f'    复制 audio.m4s...')
+        success, stdout, stderr = pull_file_from_device(audio_device, os.path.dirname(audio_local))
+        if not success:
+            print(f'    ✗ 无法复制 audio.m4s')
+            return None, title
+    else:
+        print(f'    audio.m4s 已存在')
     
-    output_mp4 = os.path.join(output_av_dir, f'{filename}.mp4')
+    output_mp4 = os.path.join(cid_path_local, f'{filename}.mp4')
     
-    print(f'    合并为 MP4...')
-    success, stdout, stderr = merge_m4s_to_mp4(video_local, audio_local, output_mp4)
-    if success:
+    if not os.path.exists(output_mp4):
+        print(f'    合并为 MP4...')
+        success, stdout, stderr = merge_m4s_to_mp4(video_local, audio_local, output_mp4)
+        if success:
+            size = os.path.getsize(output_mp4)
+            size_str = f'{size / (1024 * 1024):.2f} MB'
+            print(f'    ✓ 成功 ({size_str})')
+        else:
+            print(f'    ✗ 合并失败')
+            if stderr:
+                print(f'      错误: {stderr[:200]}')
+            return None, title
+    else:
         size = os.path.getsize(output_mp4)
         size_str = f'{size / (1024 * 1024):.2f} MB'
-        print(f'    ✓ 成功 ({size_str})')
-        return filename, title
-    else:
-        print(f'    ✗ 合并失败')
-        if stderr:
-            print(f'      错误: {stderr[:200]}')
-        return None, title
+        print(f'    ✓ MP4 已存在 ({size_str})')
+    
+    return filename, title
 
 def process_av_folder(av_id, bili_download_path, output_base_dir):
     print(f'\n处理 AV: {av_id}')
@@ -289,7 +342,27 @@ def process_av_folder(av_id, bili_download_path, output_base_dir):
             first_title = title
     
     if first_title:
-        print(f'\n  重命名文件夹...')
+        print(f'\n  整理文件结构...')
+        
+        print(f'  移动 MP4 文件到根目录...')
+        for cid_folder in cid_folders:
+            cid_path = os.path.join(output_av_dir, cid_folder)
+            if os.path.isdir(cid_path):
+                for item in os.listdir(cid_path):
+                    if item.endswith('.mp4'):
+                        src = os.path.join(cid_path, item)
+                        dst = os.path.join(output_av_dir, item)
+                        if not os.path.exists(dst):
+                            shutil.move(src, dst)
+        
+        mp4_files_check = [f for f in os.listdir(output_av_dir) if f.endswith('.mp4')]
+        if not mp4_files_check:
+            print(f'  ✗ 未找到已处理的 MP4 文件')
+            return
+        
+        print(f'  找到 {len(mp4_files_check)} 个 MP4 文件')
+        
+        print(f'  重命名文件夹...')
         sanitized_title = sanitize_filename(first_title)
         new_av_dir = os.path.join(output_base_dir, sanitized_title)
         
@@ -299,7 +372,7 @@ def process_av_folder(av_id, bili_download_path, output_base_dir):
             counter += 1
         
         try:
-            os.rename(output_av_dir, new_av_dir)
+            shutil.move(output_av_dir, new_av_dir)
             print(f'  ✓ 重命名为: {sanitized_title}')
             
             print(f'  清理中间文件...')
@@ -320,6 +393,8 @@ def process_av_folder(av_id, bili_download_path, output_base_dir):
                 print(f'    {mp4_file} ({size_str})')
         except Exception as e:
             print(f'  ✗ 重命名/清理失败: {e}')
+            if os.path.exists(output_av_dir):
+                print(f'  文件仍保留在原位置: {output_av_dir}')
 
 def get_all_av_folders(bili_download_path):
     try:
@@ -345,7 +420,7 @@ def get_all_av_folders(bili_download_path):
 
 def main():
     print('=' * 60)
-    print('B站缓存视频处理工具')
+    print('B站缓存视频处理工具（支持断点续传）')
     print('=' * 60)
     
     bili_download_path = '/storage/emulated/0/Android/data/tv.danmaku.bili/download'
@@ -378,7 +453,7 @@ def main():
         return
     
     print(f'找到 {len(target_av_ids)} 个缓存视频')
-    print(f'\n开始处理（已下载的将自动跳过）...')
+    print(f'\n开始处理（已下载/部分下载的将自动跳过）...')
     
     skipped_count = 0
     processed_count = 0
